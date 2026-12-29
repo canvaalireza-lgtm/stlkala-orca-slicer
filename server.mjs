@@ -104,8 +104,9 @@ async function runOrcaOnFile(modelPath, outDir, opts) {
 
 app.get('/health', async (_req, res) => {
   try {
-    const { stdout } = await execFileAsync(ORCA_BIN, ['--version'], { timeout: 10000 });
-    res.json({ ok: true, engine: 'orca_slicer', version: String(stdout || '').trim() });
+    const { stdout } = await execFileAsync(ORCA_BIN, ['--help'], { timeout: 10000 });
+    const firstLine = String(stdout || '').split('\n').slice(0, 2).join(' ').trim();
+    res.json({ ok: true, engine: 'orca_slicer', version: firstLine || 'ready' });
   } catch (err) {
     res.status(200).json({ ok: true, engine: 'orca_slicer', note: 'service running', error: String(err.message || err) });
   }
