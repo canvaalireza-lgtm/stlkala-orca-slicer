@@ -1,0 +1,14 @@
+{
+  "name": "stlkala-orca-slicer-service",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Headless OrcaSlicer REST microservice for STLKala smart pricing and slicer.stlkala.com",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.16",
+    "express": "^4.21.1",
+    "multer": "^1.4.5-lts.1"
+  }
+}

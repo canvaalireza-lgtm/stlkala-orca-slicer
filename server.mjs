@@ -1,0 +1,217 @@
+import express from 'express';
+import multer from 'multer';
+import AdmZip from 'adm-zip';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const app = express();
+const upload = multer({ dest: os.tmpdir(), limits: { fileSize: 100 * 1024 * 1024 } });
+
+const PORT = Number(process.env.PORT || 8090);
+const ORCA_BIN = process.env.ORCA_BIN || 'orca-slicer';
+const SLICER_API_KEY = (process.env.SLICER_API_KEY || '').trim();
+
+app.use((req, res, next) => {
+  if (!SLICER_API_KEY || req.path === '/health') return next();
+  const key = String(req.headers['x-slicer-key'] || '').trim();
+  if (key !== SLICER_API_KEY) {
+    return res.status(401).json({ ok: false, error: 'Unauthorized slicer key' });
+  }
+  return next();
+});
+
+function parseOrcaDurationToSeconds(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 0;
+  let total = 0;
+  const d = s.match(/(\d+)\s*d/);
+  const h = s.match(/(\d+)\s*h/);
+  const m = s.match(/(\d+)\s*m/);
+  const sec = s.match(/(\d+)\s*s/);
+  if (d) total += Number(d[1]) * 86400;
+  if (h) total += Number(h[1]) * 3600;
+  if (m) total += Number(m[1]) * 60;
+  if (sec) total += Number(sec[1]);
+  return total;
+}
+
+function parseOrcaGcodeMetrics(gcode) {
+  const headAndTail = gcode.slice(0, 12000) + '\n' + gcode.slice(-16000);
+  const matchVal = (re) => {
+    const m = headAndTail.match(re);
+    return m ? m[1].trim() : '';
+  };
+
+  const weightStr = matchVal(/;\s*total filament used \[g\]\s*=\s*([0-9.]+)/i)
+    || matchVal(/;\s*filament used \[g\]\s*=\s*([0-9.]+)/i);
+  const lenMmStr = matchVal(/;\s*filament used \[mm\]\s*=\s*([0-9.]+)/i);
+  const timeStr = matchVal(/;\s*estimated printing time \(normal mode\)\s*=\s*(.+)/i)
+    || matchVal(/;\s*estimated printing time\s*=\s*(.+)/i);
+  const layersStr = matchVal(/;\s*total layers count\s*=\s*(\d+)/i);
+
+  const totalWeightGrams = Math.round((Number(weightStr) || 0) * 10) / 10;
+  const filamentMeters = Math.round(((Number(lenMmStr) || 0) / 1000) * 100) / 100;
+  const printTimeSeconds = Math.max(60, parseOrcaDurationToSeconds(timeStr));
+  const layerCount = Number(layersStr) || 0;
+
+  return {
+    totalWeightGrams,
+    filamentMeters,
+    printTimeSeconds,
+    printTimeHours: Math.round((printTimeSeconds / 3600) * 100) / 100,
+    layerCount,
+  };
+}
+
+async function runOrcaOnFile(modelPath, outDir, opts) {
+  const profileJson = {
+    type: 'process',
+    name: 'STLKala-Auto',
+    layer_height: String(opts.layerHeight || 0.2),
+    initial_layer_print_height: String(Math.min(0.24, Math.max(0.16, opts.layerHeight || 0.2))),
+    wall_loops: String(opts.wallCount || 3),
+    sparse_infill_density: `${opts.infillPct ?? 20}%`,
+    sparse_infill_pattern: 'gyroid',
+    enable_support: opts.supportEnabled ? '1' : '0',
+    support_type: 'tree(auto)',
+  };
+  const profilePath = path.join(outDir, 'process_profile.json');
+  await fs.writeFile(profilePath, JSON.stringify(profileJson, null, 2), 'utf8');
+
+  const args = [
+    '-a',
+    ORCA_BIN,
+    '--slice', '0',
+    '--outputdir', outDir,
+    '--load-settings', profilePath,
+    modelPath,
+  ];
+
+  await execFileAsync('xvfb-run', args, { timeout: 90000, maxBuffer: 10 * 1024 * 1024 });
+
+  const files = await fs.readdir(outDir);
+  const gcodeFile = files.find((f) => f.toLowerCase().endsWith('.gcode'));
+  if (!gcodeFile) {
+    throw new Error('OrcaSlicer did not produce a .gcode file');
+  }
+  const gcodeText = await fs.readFile(path.join(outDir, gcodeFile), 'utf8');
+  return { gcodeText, metrics: parseOrcaGcodeMetrics(gcodeText) };
+}
+
+app.get('/health', async (_req, res) => {
+  try {
+    const { stdout } = await execFileAsync(ORCA_BIN, ['--version'], { timeout: 10000 });
+    res.json({ ok: true, engine: 'orca_slicer', version: String(stdout || '').trim() });
+  } catch (err) {
+    res.status(200).json({ ok: true, engine: 'orca_slicer', note: 'service running', error: String(err.message || err) });
+  }
+});
+
+app.post('/slice', upload.single('file'), async (req, res) => {
+  const workDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orca-'));
+  try {
+    if (!req.file) {
+      return res.status(400).json({ ok: false, error: 'Model file is required' });
+    }
+    const origName = req.file.originalname || 'model.stl';
+    const ext = path.extname(origName).toLowerCase();
+    const opts = {
+      layerHeight: Number(req.body.layerHeight || 0.2),
+      wallCount: Number(req.body.wallCount || 3),
+      infillPct: Number(req.body.infillPct ?? 20),
+      supportEnabled: String(req.body.supportEnabled ?? 'true') !== 'false',
+      material: String(req.body.material || 'PLA'),
+      includeGcode: String(req.body.includeGcode || '0') === '1',
+      excludedParts: (() => {
+        try { return JSON.parse(req.body.excludedParts || '[]'); } catch { return []; }
+      })(),
+    };
+
+    const partFiles = [];
+    if (ext === '.zip') {
+      const zip = new AdmZip(req.file.path);
+      for (const entry of zip.getEntries()) {
+        if (entry.isDirectory || entry.entryName.includes('__MACOSX')) continue;
+        const eExt = path.extname(entry.entryName).toLowerCase();
+        if (!['.stl', '.3mf', '.obj'].includes(eExt)) continue;
+        const base = path.basename(entry.entryName);
+        if (opts.excludedParts.includes(entry.entryName) || opts.excludedParts.includes(base)) continue;
+        const target = path.join(workDir, base);
+        await fs.writeFile(target, entry.getData());
+        partFiles.push({ key: entry.entryName, name: base, path: target });
+      }
+    } else {
+      const target = path.join(workDir, path.basename(origName));
+      await fs.copyFile(req.file.path, target);
+      partFiles.push({ key: origName, name: path.basename(origName), path: target });
+    }
+
+    if (partFiles.length === 0) {
+      return res.status(400).json({ ok: false, error: 'No sliceable 3D files found' });
+    }
+
+    let totalWeight = 0;
+    let totalMeters = 0;
+    let totalTimeSec = 0;
+    let maxLayers = 0;
+    let combinedGcode = '';
+    const partsBreakdown = [];
+
+    for (let i = 0; i < Math.min(partFiles.length, 12); i++) {
+      const pf = partFiles[i];
+      const outDir = path.join(workDir, `out_${i}`);
+      await fs.mkdir(outDir, { recursive: true });
+      const { gcodeText, metrics } = await runOrcaOnFile(pf.path, outDir, opts);
+      totalWeight += metrics.totalWeightGrams;
+      totalMeters += metrics.filamentMeters;
+      totalTimeSec += metrics.printTimeSeconds;
+      maxLayers = Math.max(maxLayers, metrics.layerCount);
+      if (i === 0 && opts.includeGcode) combinedGcode = gcodeText;
+
+      partsBreakdown.push({
+        key: pf.key,
+        name: pf.name,
+        included: true,
+        weightGrams: metrics.totalWeightGrams,
+        printTimeHours: metrics.printTimeHours,
+        layerCount: metrics.layerCount,
+        isDuplicateSuspect: false,
+        duplicateOf: '',
+      });
+    }
+
+    res.json({
+      ok: true,
+      sliced: true,
+      slicerEngine: 'orca_slicer',
+      layerCount: maxLayers,
+      layerHeightMm: opts.layerHeight,
+      wallCount: opts.wallCount,
+      infillPct: opts.infillPct,
+      supportEnabled: opts.supportEnabled,
+      totalWeightGrams: Math.round(totalWeight * 10) / 10,
+      modelWeightGrams: Math.round(totalWeight * 10) / 10,
+      supportWeightGrams: 0,
+      filamentMeters: Math.round(totalMeters * 100) / 100,
+      printTimeSeconds: totalTimeSec,
+      printTimeHours: Math.round((totalTimeSec / 3600) * 100) / 100,
+      partsCount: partFiles.length,
+      includedPartsCount: partFiles.length,
+      partsBreakdown,
+      ...(opts.includeGcode ? { gcodeText: combinedGcode } : {}),
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: String(err.message || err) });
+  } finally {
+    if (req.file?.path) await fs.unlink(req.file.path).catch(() => {});
+    await fs.rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+app.listen(PORT, () => {
+  console.log(`STLKala OrcaSlicer Service listening on :${PORT}`);
+});

@@ -1,0 +1,11 @@
+services:
+  orca-slicer:
+    build: .
+    container_name: stlkala-orca-slicer
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+    environment:
+      - PORT=8090
+      - SLICER_API_KEY=${SLICER_API_KEY:-change-me-strong-key}
+      - ORCA_BIN=/usr/local/bin/orca-slicer
