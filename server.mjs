@@ -68,6 +68,33 @@ function parseOrcaGcodeMetrics(gcode) {
   };
 }
 
+async function loadInheritedOrcaJson(filePath, seen = new Set()) {
+  if (!filePath || seen.has(filePath)) return {};
+  seen.add(filePath);
+  const raw = await fs.readFile(filePath, 'utf8');
+  const obj = JSON.parse(raw);
+  if (!obj.inherits) return obj;
+
+  const vendorDir = path.dirname(path.dirname(filePath));
+  const subDir = path.basename(path.dirname(filePath));
+  const parentCandidates = [
+    path.join(vendorDir, subDir, `${obj.inherits}.json`),
+    path.join(PROFILES_ROOT, 'BBL', subDir, `${obj.inherits}.json`),
+    path.join(PROFILES_ROOT, subDir, `${obj.inherits}.json`),
+  ];
+  let parentObj = {};
+  for (const cand of parentCandidates) {
+    try {
+      await fs.access(cand);
+      parentObj = await loadInheritedOrcaJson(cand, seen);
+      break;
+    } catch {}
+  }
+  const merged = { ...parentObj, ...obj };
+  delete merged.inherits;
+  return merged;
+}
+
 async function resolveDefaultOrcaProfiles(outDir, opts) {
   const machineCandidates = [
     path.join(PROFILES_ROOT, 'BBL/machine/Bambu Lab A1 0.4 nozzle.json'),
@@ -95,19 +122,24 @@ async function resolveDefaultOrcaProfiles(outDir, opts) {
     return null;
   };
 
-  const machinePath = await pickFirst(machineCandidates);
+  const machineBasePath = await pickFirst(machineCandidates);
   const processBasePath = await pickFirst(processCandidates);
-  const filamentPath = await pickFirst(filamentCandidates);
+  const filamentBasePath = await pickFirst(filamentCandidates);
 
-  if (!machinePath || !processBasePath) {
+  if (!machineBasePath || !processBasePath) {
     return null;
   }
 
-  // Merge user slicer overrides on top of the real OrcaSlicer process profile
-  const baseRaw = await fs.readFile(processBasePath, 'utf8');
-  const baseObj = JSON.parse(baseRaw);
+  const machineObj = await loadInheritedOrcaJson(machineBasePath);
+  if (!machineObj.before_layer_change_gcode) {
+    machineObj.before_layer_change_gcode = 'G92 E0\n';
+  }
+  const machinePath = path.join(outDir, 'machine_resolved.json');
+  await fs.writeFile(machinePath, JSON.stringify(machineObj, null, 2), 'utf8');
+
+  const processObj = await loadInheritedOrcaJson(processBasePath);
   const customProcess = {
-    ...baseObj,
+    ...processObj,
     layer_height: String(opts.layerHeight || 0.2),
     wall_loops: String(opts.wallCount || 3),
     sparse_infill_density: `${opts.infillPct ?? 20}%`,
@@ -115,6 +147,13 @@ async function resolveDefaultOrcaProfiles(outDir, opts) {
   };
   const customProcessPath = path.join(outDir, 'custom_process.json');
   await fs.writeFile(customProcessPath, JSON.stringify(customProcess, null, 2), 'utf8');
+
+  let filamentPath = null;
+  if (filamentBasePath) {
+    const filObj = await loadInheritedOrcaJson(filamentBasePath);
+    filamentPath = path.join(outDir, 'filament_resolved.json');
+    await fs.writeFile(filamentPath, JSON.stringify(filObj, null, 2), 'utf8');
+  }
 
   return { machinePath, customProcessPath, filamentPath };
 }
