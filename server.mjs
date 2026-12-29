@@ -141,9 +141,22 @@ async function resolveDefaultOrcaProfiles(outDir, opts) {
   const customProcess = {
     ...processObj,
     layer_height: String(opts.layerHeight || 0.2),
+    initial_layer_print_height: String(opts.initialLayerHeight || opts.layerHeight || 0.2),
+    line_width: String(opts.lineWidth || 0.42),
+    seam_position: String(opts.seamPosition || 'aligned'),
     wall_loops: String(opts.wallCount || 3),
+    top_shell_layers: String(opts.topShellLayers || 4),
+    bottom_shell_layers: String(opts.bottomShellLayers || 4),
     sparse_infill_density: `${opts.infillPct ?? 20}%`,
+    sparse_infill_pattern: String(opts.infillPattern || 'gyroid'),
+    outer_wall_speed: String(opts.outerWallSpeed || 120),
+    inner_wall_speed: String(opts.innerWallSpeed || 200),
+    sparse_infill_speed: String(opts.infillSpeed || 220),
+    travel_speed: String(opts.travelSpeed || 350),
     enable_support: opts.supportEnabled ? '1' : '0',
+    support_type: String(opts.supportType || 'tree(auto)'),
+    support_threshold_angle: String(opts.supportThresholdAngle || 30),
+    brim_type: String(opts.brimType || 'auto'),
   };
   const customProcessPath = path.join(outDir, 'custom_process.json');
   await fs.writeFile(customProcessPath, JSON.stringify(customProcess, null, 2), 'utf8');
@@ -206,9 +219,23 @@ app.post('/slice', upload.single('file'), async (req, res) => {
     const ext = path.extname(origName).toLowerCase();
     const opts = {
       layerHeight: Number(req.body.layerHeight || 0.2),
+      initialLayerHeight: Number(req.body.initialLayerHeight || req.body.layerHeight || 0.2),
+      lineWidth: Number(req.body.lineWidth || 0.42),
+      seamPosition: String(req.body.seamPosition || 'aligned'),
       wallCount: Number(req.body.wallCount || 3),
+      topShellLayers: Number(req.body.topShellLayers || 4),
+      bottomShellLayers: Number(req.body.bottomShellLayers || 4),
       infillPct: Number(req.body.infillPct ?? 20),
+      infillPattern: String(req.body.infillPattern || 'gyroid'),
+      outerWallSpeed: Number(req.body.outerWallSpeed || 120),
+      innerWallSpeed: Number(req.body.innerWallSpeed || 200),
+      infillSpeed: Number(req.body.infillSpeed || 220),
+      travelSpeed: Number(req.body.travelSpeed || 350),
       supportEnabled: String(req.body.supportEnabled ?? 'true') !== 'false',
+      supportType: String(req.body.supportType || 'tree(auto)'),
+      supportThresholdAngle: Number(req.body.supportThresholdAngle || 30),
+      brimType: String(req.body.brimType || 'auto'),
+      printerProfile: String(req.body.printerProfile || 'bambu_a1'),
       material: String(req.body.material || 'PLA'),
       includeGcode: String(req.body.includeGcode || '0') === '1',
       excludedParts: (() => {
