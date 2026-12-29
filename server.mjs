@@ -41,7 +41,7 @@ function parseOrcaDurationToSeconds(raw) {
 }
 
 function parseOrcaGcodeMetrics(gcode) {
-  const headAndTail = gcode.slice(0, 12000) + '\n' + gcode.slice(-16000);
+  const headAndTail = gcode.slice(0, 20000) + '\n' + gcode.slice(-24000);
   const matchVal = (re) => {
     const m = headAndTail.match(re);
     return m ? m[1].trim() : '';
@@ -50,9 +50,12 @@ function parseOrcaGcodeMetrics(gcode) {
   const weightStr = matchVal(/;\s*total filament used \[g\]\s*=\s*([0-9.]+)/i)
     || matchVal(/;\s*filament used \[g\]\s*=\s*([0-9.]+)/i);
   const lenMmStr = matchVal(/;\s*filament used \[mm\]\s*=\s*([0-9.]+)/i);
-  const timeStr = matchVal(/;\s*estimated printing time \(normal mode\)\s*=\s*(.+)/i)
-    || matchVal(/;\s*estimated printing time\s*=\s*(.+)/i);
-  const layersStr = matchVal(/;\s*total layers count\s*=\s*(\d+)/i);
+  const timeStr = matchVal(/;\s*total estimated time:\s*([^\r\n;]+)/i)
+    || matchVal(/;\s*model printing time:\s*([^\r\n;]+)/i)
+    || matchVal(/;\s*estimated printing time \(normal mode\)\s*=\s*([^\r\n;]+)/i)
+    || matchVal(/;\s*estimated printing time\s*=\s*([^\r\n;]+)/i);
+  const layersStr = matchVal(/;\s*total layer number:\s*(\d+)/i)
+    || matchVal(/;\s*total layers count\s*=\s*(\d+)/i);
 
   const totalWeightGrams = Math.round((Number(weightStr) || 0) * 10) / 10;
   const filamentMeters = Math.round(((Number(lenMmStr) || 0) / 1000) * 100) / 100;
