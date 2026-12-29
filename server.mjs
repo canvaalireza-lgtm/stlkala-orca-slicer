@@ -14,6 +14,7 @@ const upload = multer({ dest: os.tmpdir(), limits: { fileSize: 100 * 1024 * 1024
 const PORT = Number(process.env.PORT || 8090);
 const ORCA_BIN = process.env.ORCA_BIN || 'orca-slicer';
 const SLICER_API_KEY = (process.env.SLICER_API_KEY || '').trim();
+const PROFILES_ROOT = '/opt/orcaslicer/squashfs-root/resources/profiles';
 
 app.use((req, res, next) => {
   if (!SLICER_API_KEY || req.path === '/health') return next();
@@ -67,36 +68,80 @@ function parseOrcaGcodeMetrics(gcode) {
   };
 }
 
-async function runOrcaOnFile(modelPath, outDir, opts) {
-  const profileJson = {
-    type: 'process',
-    name: 'STLKala-Auto',
-    layer_height: String(opts.layerHeight || 0.2),
-    initial_layer_print_height: String(Math.min(0.24, Math.max(0.16, opts.layerHeight || 0.2))),
-    wall_loops: String(opts.wallCount || 3),
-    sparse_infill_density: `${opts.infillPct ?? 20}%`,
-    sparse_infill_pattern: 'gyroid',
-    enable_support: opts.supportEnabled ? '1' : '0',
-    support_type: 'tree(auto)',
-  };
-  const profilePath = path.join(outDir, 'process_profile.json');
-  await fs.writeFile(profilePath, JSON.stringify(profileJson, null, 2), 'utf8');
-
-  const args = [
-    '-a',
-    ORCA_BIN,
-    '--slice', '0',
-    '--outputdir', outDir,
-    '--load-settings', profilePath,
-    modelPath,
+async function resolveDefaultOrcaProfiles(outDir, opts) {
+  const machineCandidates = [
+    path.join(PROFILES_ROOT, 'BBL/machine/Bambu Lab A1 0.4 nozzle.json'),
+    path.join(PROFILES_ROOT, 'BBL/machine/Bambu Lab P1S 0.4 nozzle.json'),
+    path.join(PROFILES_ROOT, 'Prusa/machine/Prusa MK4 0.4 nozzle.json'),
+  ];
+  const processCandidates = [
+    path.join(PROFILES_ROOT, 'BBL/process/0.20mm Standard @BBL A1.json'),
+    path.join(PROFILES_ROOT, 'BBL/process/0.20mm Standard @BBL X1C.json'),
+    path.join(PROFILES_ROOT, 'Prusa/process/0.20mm Standard @Prusa MK4.json'),
+  ];
+  const filamentCandidates = [
+    path.join(PROFILES_ROOT, 'BBL/filament/Bambu PLA Basic @BBL A1.json'),
+    path.join(PROFILES_ROOT, 'BBL/filament/Generic PLA @BBL A1.json'),
+    path.join(PROFILES_ROOT, 'Prusa/filament/Generic PLA @Prusa.json'),
   ];
 
-  await execFileAsync('xvfb-run', args, { timeout: 90000, maxBuffer: 10 * 1024 * 1024 });
+  const pickFirst = async (list) => {
+    for (const p of list) {
+      try {
+        await fs.access(p);
+        return p;
+      } catch {}
+    }
+    return null;
+  };
+
+  const machinePath = await pickFirst(machineCandidates);
+  const processBasePath = await pickFirst(processCandidates);
+  const filamentPath = await pickFirst(filamentCandidates);
+
+  if (!machinePath || !processBasePath) {
+    return null;
+  }
+
+  // Merge user slicer overrides on top of the real OrcaSlicer process profile
+  const baseRaw = await fs.readFile(processBasePath, 'utf8');
+  const baseObj = JSON.parse(baseRaw);
+  const customProcess = {
+    ...baseObj,
+    layer_height: String(opts.layerHeight || 0.2),
+    wall_loops: String(opts.wallCount || 3),
+    sparse_infill_density: `${opts.infillPct ?? 20}%`,
+    enable_support: opts.supportEnabled ? '1' : '0',
+  };
+  const customProcessPath = path.join(outDir, 'custom_process.json');
+  await fs.writeFile(customProcessPath, JSON.stringify(customProcess, null, 2), 'utf8');
+
+  return { machinePath, customProcessPath, filamentPath };
+}
+
+async function runOrcaOnFile(modelPath, outDir, opts) {
+  const profiles = await resolveDefaultOrcaProfiles(outDir, opts);
+  const args = ['-a', ORCA_BIN, '--slice', '0', '--outputdir', outDir];
+
+  if (profiles) {
+    args.push('--load-settings', `${profiles.machinePath};${profiles.customProcessPath}`);
+    if (profiles.filamentPath) {
+      args.push('--load-filaments', profiles.filamentPath);
+    }
+  }
+  args.push(modelPath);
+
+  try {
+    await execFileAsync('xvfb-run', args, { timeout: 90000, maxBuffer: 15 * 1024 * 1024 });
+  } catch (err) {
+    const detail = [err.message, err.stderr, err.stdout].filter(Boolean).join(' | ');
+    throw new Error(detail.slice(0, 800));
+  }
 
   const files = await fs.readdir(outDir);
   const gcodeFile = files.find((f) => f.toLowerCase().endsWith('.gcode'));
   if (!gcodeFile) {
-    throw new Error('OrcaSlicer did not produce a .gcode file');
+    throw new Error(`OrcaSlicer did not produce a .gcode file. Output files: ${files.join(', ')}`);
   }
   const gcodeText = await fs.readFile(path.join(outDir, gcodeFile), 'utf8');
   return { gcodeText, metrics: parseOrcaGcodeMetrics(gcodeText) };
